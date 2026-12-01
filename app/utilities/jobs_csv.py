@@ -44,7 +44,8 @@ def recover_and_reset_jobs_csv(csv_path: str) -> None:
     there is nothing in it worth keeping once its jobs are accounted for.
 
     Call this once per process start (e.g. from build_agent()), not on every new session — the csv
-    only ever reflects the single most recent search anyway."""
+    only ever reflects the single most recent search anyway. The one exception is between cycles of a
+    repeated search (streamlit_app.start_next_cycle), so each cycle doesn't refill the last one's jobs."""
     if not os.path.exists(csv_path):
         return
     for row in read_job_rows(csv_path):

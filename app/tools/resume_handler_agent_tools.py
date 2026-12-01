@@ -40,12 +40,12 @@ _SERIF_FLAG = 1 << 2
 ORIGINAL_RESUME_FILE_NAME = "resume.pdf"
 ORIGINAL_RESUME_FILE_PATH = os.path.join(OUTPUT_DIRECTORY, "resume.pdf")
 
-def _extract_style_profile(pdf_base64: str) -> dict:
+def _extract_style_profile(resume_pdf: str) -> dict:
     """Inspect the original resume's own PDF (font sizes, bold headers, serif/sans family, an
     accent color, and whether the name banner is centered) so the tailored resume can be
     rendered to match its look, instead of a fixed generic style."""
     try:
-        doc = fitz.open(stream=base64.b64decode(pdf_base64), filetype="pdf")
+        doc = fitz.open(stream=base64.b64decode(resume_pdf), filetype="pdf")
     except Exception:
         return _DEFAULT_STYLE
     if doc.page_count == 0:
@@ -112,12 +112,12 @@ def _extract_style_profile(pdf_base64: str) -> dict:
         "name_centered": name_centered,
     }
 
-def _extract_resume_text(pdf_base64: str) -> str:
+def _extract_resume_text(resume_pdf: str) -> str:
     """Extract the original resume's plain text (first page, matching _extract_style_profile's
     single-page assumption) so a rejected job's resume file can still be produced with the
     unmodified original content, with no LLM call."""
     try:
-        doc = fitz.open(stream=base64.b64decode(pdf_base64), filetype="pdf")
+        doc = fitz.open(stream=base64.b64decode(resume_pdf), filetype="pdf")
     except Exception:
         return ""
     if doc.page_count == 0:
@@ -136,13 +136,13 @@ def _classify_resume_line(stripped: str, is_first_nonempty: bool) -> str:
         return "header"
     return "body"
 
-def _write_resume_pdf(text: str, row: dict, pdf_base64: str, profile: dict) -> str:
+def _write_resume_pdf(text: str, row: dict, resume_pdf: str, profile: dict) -> str:
 
     filename = f"{profile['name']}_resume.pdf".replace(" ", "_").replace("/", "-")
     company_dir = os.path.join(OUTPUT_DIRECTORY, row['company'].replace(" ", "_").replace("/", "-"))
     os.makedirs(company_dir, exist_ok=True)
     filepath = os.path.join(company_dir, filename)
-    style = _extract_style_profile(pdf_base64)
+    style = _extract_style_profile(resume_pdf)
 
     for char, replacement in _PDF_CHAR_REPLACEMENTS.items():
         text = text.replace(char, replacement)
@@ -188,8 +188,8 @@ def _write_resume_pdf(text: str, row: dict, pdf_base64: str, profile: dict) -> s
 async def analyze_resume_and_make_suggestions(runtime: ToolRuntime) -> str:
     """Fetch job description and add changes to resume(passed as pdf) by tailoring it to each job description and save it to csv for human approval"""
     csv_path = runtime.state.get("pathToJobsCsv")
-    pdf_base64 = runtime.state.get("pdfBase64")
-    if not csv_path or not pdf_base64:
+    resume_pdf = runtime.context.resume_pdf
+    if not csv_path or not resume_pdf:
         return "No CSV file path key found"
 
     with open(csv_path, newline="", encoding="utf-8") as f:
@@ -216,7 +216,7 @@ async def analyze_resume_and_make_suggestions(runtime: ToolRuntime) -> str:
                 {
                     "type": "file",
                     "mime_type": "application/pdf",
-                    "base64": pdf_base64,
+                    "base64": resume_pdf,
                 },
             ]
         )
@@ -237,13 +237,12 @@ async def analyze_resume_and_make_suggestions(runtime: ToolRuntime) -> str:
         writer.writerows(rows)
 
     return ToolMessage(
-        f"Tailored resume suggestions for all jobs and saved to csv {csv_path}. "
-        f"Next step: wait for the user to approve individual jobs before generating tailored files.",
+        f"Tailored resume suggestions for all jobs and saved to csv {csv_path}.",
         tool_call_id=runtime.tool_call_id,
     )
 
 
-async def generate_tailored_resume_for_row(pdf_base64: str, row: dict, profile: dict) -> str:
+async def generate_tailored_resume_for_row(resume_pdf: str, row: dict, profile: dict) -> str:
     """Generate one resume file for a single job row (never overwrites the original resume).
 
     If the job's suggestions were approved (apply_resume_corrections == "true"), the resume is
@@ -270,7 +269,7 @@ async def generate_tailored_resume_for_row(pdf_base64: str, row: dict, profile: 
                 {
                     "type": "file",
                     "mime_type": "application/pdf",
-                    "base64": pdf_base64,
+                    "base64": resume_pdf,
                 },
             ]
         )
@@ -278,7 +277,7 @@ async def generate_tailored_resume_for_row(pdf_base64: str, row: dict, profile: 
         try:
             response = await llm.ainvoke([message])
             text = response.content
-            return _write_resume_pdf(text, row, pdf_base64, profile)
+            return _write_resume_pdf(text, row, resume_pdf, profile)
         except Exception as e:
             logger.exception("Could not generate tailored resume for job=%s, company=%s, location=%s, due to: %s",
                              row["title"], row["company"], row["location"], e)
@@ -292,8 +291,8 @@ async def resume_corrections_and_download(runtime: ToolRuntime) -> str:
         LLM-tailored rewrite for jobs marked apply_resume_corrections=True, and the original \
         resume's unchanged text for the rest."""
     csv_path = runtime.state.get("pathToJobsCsv")
-    pdf_base64 = runtime.state.get("pdfBase64")
-    if not csv_path or not pdf_base64:
+    resume_pdf = runtime.context.resume_pdf
+    if not csv_path or not resume_pdf:
         return "No CSV file path key found"
 
     with open(csv_path, newline="", encoding="utf-8") as f:
@@ -305,11 +304,11 @@ async def resume_corrections_and_download(runtime: ToolRuntime) -> str:
 
     async def apply_suggestions(row, profile):
         row.setdefault("tailored_resume_path", "")
-        filepath = await generate_tailored_resume_for_row(pdf_base64, row, profile)
+        filepath = await generate_tailored_resume_for_row(resume_pdf, row, profile)
         row["tailored_resume_path"] = filepath
         saved_files.append(filepath)
 
-    profile = await get_or_extract_applicant_profile(pdf_base64) if pdf_base64 else {}
+    profile = await get_or_extract_applicant_profile(resume_pdf) if resume_pdf else {}
     await asyncio.gather(*(apply_suggestions(row, profile) for row in rows))
 
     with open(csv_path, "w", newline="", encoding="utf-8") as f:

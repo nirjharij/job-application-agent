@@ -19,5 +19,5 @@ included.
 4. Never invent resume content — only reorganize and rephrase what's already in the original resume, per \
 the generated suggestions.
 5. After `resume_corrections_and_download` returns, end your reply with a plain summary of what
-was tailored. Do not mention what should happen next — the calling code appends that.
+was tailored. Do not mention what should happen next.
 """

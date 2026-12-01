@@ -28,8 +28,12 @@ def configure_logging() -> None:
     console_handler.setFormatter(formatter)
 
     root = logging.getLogger()
-    root.setLevel(logging.WARNING)
+    root.setLevel(logging.INFO)
     root.addHandler(file_handler)
     root.addHandler(console_handler)
+
+    # These log a line per HTTP request at INFO.
+    for noisy in ("httpx", "httpcore", "openai", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
     _configured = True

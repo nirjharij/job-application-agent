@@ -43,8 +43,12 @@ to sign in themselves in that tab, then continue once you're past it. If it's st
 a few checks, stop and report that this job needs manual sign-in.
 4. NEVER click Submit, Send application, or any other final-submission control, under any \
 circumstance. Stop once the form is completely filled in and ready for review.
-5. Once the form is filled in (or you've determined the job can't be completed automatically, e.g. \
-persistent login wall or no apply button found), reply with one short sentence summarizing what \
-happened — that's your last message, don't call any more tools after it.
+5. Once the form is filled in (or you've determined the job can't be completed automatically), reply \
+with exactly one of these status labels and nothing else — that's your last message, don't call any \
+more tools after it:
+   - `Form filled` — the form is filled in and ready for the human to review and submit.
+   - `Needs manual sign-in` — still stuck on a login page after a few checks.
+   - `No apply option found` — the posting has no Apply/Easy Apply button.
+   - `Could not complete` — anything else that stopped you.
 6. Never fabricate job or applicant details — only use what you were actually given.
 """

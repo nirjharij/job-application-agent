@@ -20,6 +20,6 @@ so there is nothing to confirm in chat first either before or after calling it.
 ask if you should proceed.
 3. Never fabricate job or applicant details, and never submit anything — both are already guaranteed \
 by `start_applying`'s own internal process, not something you need to enforce yourself.
-4. After request_application_review returns, end your reply with a plain summary of what was applied \
-to. Do not suggest, offer, or imply any further action — this is the final step of the pipeline.
+4. After request_application_review returns, reply with one short sentence saying applying is \
+complete. Do not list jobs or suggest any further action.
 """

@@ -19,7 +19,8 @@ MCP_TOOL_TIMEOUT_SECONDS = 30
 MCP_TOOL_MAX_ATTEMPTS = 3
 MCP_TOOL_RETRY_BACKOFF_SECONDS = 2
 
-_linkedin_client = None
+_linkedin_session_cm = None
+_linkedin_session = None
 _linkedin_tools = None
 # needed so that it is not garbage collected
 _mcp_session_cm = None
@@ -70,20 +71,35 @@ def get_current_apply_jobs_session():
     return _mcp_session
 
 async def get_linkedin_mcp_tools() -> list:
-    """Fetch the LinkedIn MCP server's tools once (first call only) and cache them, so every scrape
-    after the first reuses the same client instead of spinning up a new mcp-server-linkedin
-    subprocess."""
-    global _linkedin_client, _linkedin_tools
-    if _linkedin_client is None:
-        _linkedin_client = MultiServerMCPClient(LINKEDIN_MCP_CONFIG)
+    """Open one persistent mcp-server-linkedin session (first call only) and return its tools bound to
+    it. Tools from MultiServerMCPClient.get_tools() carry no session, so langchain_mcp_adapters spawns a
+    new server subprocess on every single tool call — loading them from a held-open session instead
+    is what keeps it to one subprocess (and one Chromium startup flash) per app run."""
+    global _linkedin_session_cm, _linkedin_session, _linkedin_tools
     if _linkedin_tools is None:
         try:
-            _linkedin_tools = await _linkedin_client.get_tools(server_name="mcp-server-linkedin")
+            client = MultiServerMCPClient(LINKEDIN_MCP_CONFIG)
+            _linkedin_session_cm = client.session("mcp-server-linkedin")
+            _linkedin_session = await _linkedin_session_cm.__aenter__()
+            _linkedin_tools = await load_mcp_tools(_linkedin_session)
         except Exception as exc:
-            # Reset the client too, not just the tools cache, so a retry launches a fresh
-            # mcp-server-linkedin subprocess instead of reusing one that failed to connect.
-            _linkedin_client = None
+            _linkedin_session_cm = None
+            _linkedin_session = None
             _linkedin_tools = None
             logger.exception("Failed to establish the LinkedIn MCP connection")
             raise MCPConnectionError(f"Could not connect to the LinkedIn MCP server: {exc}") from exc
     return _linkedin_tools
+
+async def reset_linkedin_mcp_session() -> None:
+    """Drop the cached LinkedIn MCP session so the next get_linkedin_mcp_tools() starts a fresh server —
+    otherwise a crashed server would leave every later search failing on the same dead pipe."""
+    global _linkedin_session_cm, _linkedin_session, _linkedin_tools
+    session_cm = _linkedin_session_cm
+    _linkedin_session_cm = None
+    _linkedin_session = None
+    _linkedin_tools = None
+    if session_cm is not None:
+        try:
+            await session_cm.__aexit__(None, None, None)
+        except Exception:
+            logger.warning("Error closing the old LinkedIn MCP session", exc_info=True)

@@ -12,9 +12,17 @@ from langgraph.store.postgres import PostgresStore
 from langgraph.types import Command
 
 from config import CSV_FILENAME, OUTPUT_DIRECTORY, get_llm
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from utilities.jobs_csv import recover_and_reset_jobs_csv
 from utilities.jobs_db import DB_URI
+from utilities.linkedin.search_filters import (
+    DatePosted,
+    ExperienceLevel,
+    JobSearchFilters,
+    JobType,
+    SortBy,
+    WorkType,
+)
 from prompts.apply_jobs_agent_prompt import APPLY_JOBS_AGENT_SYSTEM_PROMPT
 from prompts.job_search_agent_prompt import JOB_SEARCH_AGENT_SYSTEM_PROMPT
 from prompts.main_agent_prompt import MAIN_AGENT_SYSTEM_PROMPT
@@ -35,26 +43,27 @@ logger = logging.getLogger(__name__)
 
 @dataclass
 class JobSearchContext:
-    numJobs: int
+    num_jobs: int
     role: str
-    city: str
+    location: str
+    filters: JobSearchFilters = field(default_factory=JobSearchFilters)
+
+@dataclass
+class ResumeContext:
+    resume_pdf: str
 
 class JobApplicationAgentState(AgentState):
     pathToJobsCsv: str
-    pdfBase64: str
 
 class JobSearchAgentState(AgentState):
     pathToJobsCsv: str
-    numJobs: int
 
 class ResumeHandlerAgentState(AgentState):
     pathToJobsCsv: str
-    pdfBase64: str
     tailoredResumeFiles: list
 
 class ApplyJobsAgentState(AgentState):
     pathToJobsCsv: str
-    pdfBase64: str
 
 _store_cm = None  # holds a reference to the entered context manager below so it isn't garbage
                   # collected (which would close its connection) once build_agent() returns.
@@ -92,6 +101,7 @@ async def build_agent():
             request_application_review,
         ],
         state_schema=ApplyJobsAgentState,
+        context_schema=ResumeContext,
         checkpointer=True,
         middleware=[
             HumanInTheLoopMiddleware(
@@ -105,6 +115,7 @@ async def build_agent():
         system_prompt=RESUME_HANDLER_AGENT_SYSTEM_PROMPT,
         tools=[analyze_resume_and_make_suggestions, resume_corrections_and_download],
         state_schema=ResumeHandlerAgentState,
+        context_schema=ResumeContext,
         checkpointer=True,
         middleware=[
             HumanInTheLoopMiddleware(
@@ -113,15 +124,47 @@ async def build_agent():
         ],
     )
 
-    @tool
-    async def call_job_search_agent(role, city, runtime: ToolRuntime, num_jobs: int = 3) -> str:
-        """Call the job search subagent to find jobs on LinkedIn"""
+    @tool(parse_docstring=True)
+    async def call_job_search_agent(
+        runtime: ToolRuntime,
+        role: str,
+        location: str,
+        num_jobs: int = 3,
+        date_posted: DatePosted | None = None,
+        job_type: list[JobType] | None = None,
+        experience_level: list[ExperienceLevel] | None = None,
+        work_type: list[WorkType] | None = None,
+        easy_apply: bool = False,
+        sort_by: SortBy | None = None,
+    ) -> str:
+        """Call the job search subagent to find jobs on LinkedIn.
+
+        Args:
+            role: The job title/keywords to search for.
+            location: The city/region/country to search in.
+            num_jobs: How many jobs to find.
+            date_posted: Only jobs posted within this period.
+            job_type: Only these employment types.
+            experience_level: Only these seniority levels.
+            work_type: Only these workplace types.
+            easy_apply: Only jobs with LinkedIn Easy Apply.
+            sort_by: "date" for most recent first, "relevance" for best match first.
+        """
+        filters = JobSearchFilters(
+            date_posted=date_posted,
+            job_type=job_type or [],
+            experience_level=experience_level or [],
+            work_type=work_type or [],
+            easy_apply=easy_apply,
+            sort_by=sort_by,
+        )
+        request = f"Find {num_jobs} job(s) for {role} in {location}"
+        if filters.describe():
+            request += f" with filters: {filters.describe()}"
         try:
             response = await job_search_agent.ainvoke(
-                {
-                    "messages": [HumanMessage(content=f"Find {num_jobs} job(s) for {role} in {city}")]
-                },
-                context=JobSearchContext(numJobs=num_jobs, role=role, city=city),
+                {"messages": [HumanMessage(content=request)]},
+                context=JobSearchContext(num_jobs=num_jobs, role=role, location=location, filters=filters),
                 config=runtime.config,
             )
         except GraphBubbleUp:
@@ -136,9 +179,7 @@ async def build_agent():
             })
         return Command(update={
             "pathToJobsCsv": response.get("pathToJobsCsv"),
-            "messages": [ToolMessage(response["messages"][-1].content
-            +"\n\nNext step is to analyze resume",
-            tool_call_id=runtime.tool_call_id)],
+            "messages": [ToolMessage(response["messages"][-1].content, tool_call_id=runtime.tool_call_id)],
         })
 
     @tool
@@ -151,9 +192,9 @@ prepare tailored versions."""
                     "messages": [HumanMessage(
                         content="Analyze my resume against the job descriptions, then prepare tailored versions."
                     )],
-                    "pdfBase64": runtime.state.get("pdfBase64"),
                     "pathToJobsCsv": runtime.state.get("pathToJobsCsv"),
                 },
+                context=runtime.context,
                 config=runtime.config,
             )
         except GraphBubbleUp:
@@ -167,9 +208,7 @@ prepare tailored versions."""
             })
         return Command(update={
             "pathToJobsCsv": response.get("pathToJobsCsv"),
-            "messages": [ToolMessage(response["messages"][-1].content
-             + "\n\nNext step: Resume tailoring is complete, the next step is to apply to these jobs.",
-             tool_call_id=runtime.tool_call_id)],
+            "messages": [ToolMessage(response["messages"][-1].content, tool_call_id=runtime.tool_call_id)],
         })
 
     @tool
@@ -183,8 +222,8 @@ prepare tailored versions."""
                 {
                     "messages": [HumanMessage(content="Apply to the jobs in the jobs csv.")],
                     "pathToJobsCsv": runtime.state.get("pathToJobsCsv"),
-                    "pdfBase64": runtime.state.get("pdfBase64"),
                 },
+                context=runtime.context,
                 config=runtime.config,
             )
         except GraphBubbleUp:
@@ -203,6 +242,7 @@ prepare tailored versions."""
     main_agent = create_agent(
         model=llm,
         state_schema=JobApplicationAgentState,
+        context_schema=ResumeContext,
         tools=[call_job_search_agent, call_resume_handler_agent, call_apply_jobs_agent],
         system_prompt=MAIN_AGENT_SYSTEM_PROMPT,
         checkpointer=InMemorySaver(),

@@ -17,6 +17,17 @@ from utilities.mcp_tools import MCPConnectionError, get_apply_jobs_mcp_tools, ge
 # Bounds each job's tool-calling loop below so a confused model can't run forever on one job.
 _MAX_STEPS_PER_JOB = 40
 
+# Must match the labels JOB_FILLER_AGENT_SYSTEM_PROMPT tells the model to reply with.
+FILL_STATUSES = ("Form filled", "Needs manual sign-in", "No apply option found", "Could not complete")
+FILL_STATUS_FALLBACK = "Could not complete"
+
+
+def _to_fill_status(reply: str) -> str:
+    for status in FILL_STATUSES:
+        if status.lower() in reply.lower():
+            return status
+    return FILL_STATUS_FALLBACK
+
 logger = logging.getLogger(__name__)
 
 async def _fill_one_job(llm_with_tools, tools_by_name: dict, job: dict, profile_lines: str) -> str:
@@ -50,7 +61,7 @@ async def _fill_one_job(llm_with_tools, tools_by_name: dict, job: dict, profile_
                 messages.append(ToolMessage(content=f"Tool '{call['name']}' failed: {e}", tool_call_id=call["id"]))
                 continue
             messages.append(result)
-    return "Gave up after too many steps without finishing."
+    return FILL_STATUS_FALLBACK
 
 @tool
 async def start_applying(runtime: ToolRuntime) -> str:
@@ -66,8 +77,8 @@ async def start_applying(runtime: ToolRuntime) -> str:
     if not rows:
         return ToolMessage("No jobs found in the csv — nothing to apply to.", tool_call_id=runtime.tool_call_id)
 
-    pdf_base64 = runtime.state.get("pdfBase64")
-    profile = await get_or_extract_applicant_profile(pdf_base64) if pdf_base64 else {}
+    resume_pdf = runtime.context.resume_pdf
+    profile = await get_or_extract_applicant_profile(resume_pdf) if resume_pdf else {}
     profile_lines = "\n".join(f"- {k}: {v}" for k, v in profile.items() if v) or "(none provided)"
 
     try:
@@ -84,15 +95,15 @@ async def start_applying(runtime: ToolRuntime) -> str:
     for job in rows:
         update_job_row(csv_path, job["url"], job_application_status=JOB_APPLICATION_STATUS_APPLYING)
         try:
-            summary = await _fill_one_job(llm_with_tools, tools_by_name, job, profile_lines)
-        except Exception as e:
-            summary = f"Failed: {e}"
-        results.append(f"- {job['url']}: {summary}")
+            fill_status = _to_fill_status(await _fill_one_job(llm_with_tools, tools_by_name, job, profile_lines))
+        except Exception:
+            logger.exception("Filling job %s failed", job["url"])
+            fill_status = FILL_STATUS_FALLBACK
+        update_job_row(csv_path, job["url"], fill_status=fill_status)
+        results.append(f"- {job['title']}: {fill_status}")
 
     return ToolMessage(
-        f"Processed {len(rows)} job(s):\n" + "\n".join(results) +
-        "\n\nNow review, submit, and close each tab; once you've submitted a job, mark it applied "
-        "from the Jobs found table.",
+        f"Processed {len(rows)} job(s):\n" + "\n".join(results),
         tool_call_id=runtime.tool_call_id,
     )
 
