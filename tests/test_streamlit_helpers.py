@@ -8,6 +8,7 @@ agents (Postgres + LLM) at module scope — so the `streamlit_app` fixture stubs
 from types import SimpleNamespace
 
 import pytest
+from langchain_core.messages import AIMessage
 
 from conftest import CSV_FIELDNAMES, job_row, read_csv, write_csv
 
@@ -23,6 +24,18 @@ def _interrupt(name):
 def test_no_jobs_csv_means_the_search_failed(streamlit_app):
     assert streamlit_app.advance_phase({}) == "search_failed"
     assert streamlit_app.advance_phase({"pathToJobsCsv": ""}) == "search_failed"
+
+
+def test_off_topic_refusal_moves_to_off_topic(streamlit_app):
+    from prompts.main_agent_prompt import OFF_TOPIC_REPLY
+
+    response = {"messages": [AIMessage(content=f" {OFF_TOPIC_REPLY}\n")]}
+    assert streamlit_app.advance_phase(response) == "off_topic"
+
+
+def test_any_other_reply_without_a_csv_is_a_failed_search(streamlit_app):
+    response = {"messages": [AIMessage(content="Dear Google hiring team, ...")]}
+    assert streamlit_app.advance_phase(response) == "search_failed"
 
 
 def test_a_missing_csv_wins_over_a_pending_interrupt(streamlit_app):
@@ -121,3 +134,76 @@ def test_an_unknown_url_is_a_no_op_that_preserves_every_row(streamlit_app, two_r
     assert len(rows) == len(before)
     # The column is still created and back-filled, just never set on any row.
     assert [r["apply_resume_corrections"] for r in rows] == ["", ""]
+
+
+# --- repeated search scheduling -------------------------------------------------------------
+
+
+def _schedule(streamlit_app, interval_hours=2, runs=0):
+    st = streamlit_app.st
+    st.session_state.user_prompt = "python jobs in Berlin"
+    st.session_state.schedule = {"interval_hours": interval_hours, "next_run_at": None, "runs": runs}
+    return st.session_state
+
+
+def test_a_one_off_run_starts_without_a_schedule(streamlit_app):
+    state = streamlit_app.st.session_state
+    state.user_prompt = "python jobs in Berlin"
+
+    streamlit_app.begin_run(now=1000)
+
+    assert state.phase == "starting"
+    assert state.pending_inputs == {"userPrompt": "python jobs in Berlin"}
+    assert state.schedule is None
+
+
+def test_a_scheduled_run_sets_the_next_one_an_interval_after_it_starts(streamlit_app):
+    state = _schedule(streamlit_app, interval_hours=2)
+
+    streamlit_app.begin_run(now=1000)
+
+    assert state.schedule["next_run_at"] == 1000 + 2 * 3600
+    assert state.schedule["runs"] == 1
+
+
+def test_the_next_cycle_uses_a_fresh_thread_and_finalizes_the_last_csv(streamlit_app, monkeypatch):
+    recovered = []
+    monkeypatch.setattr(streamlit_app, "recover_and_reset_jobs_csv", recovered.append)
+    state = _schedule(streamlit_app, runs=1)
+    state.main_response = {"pathToJobsCsv": "/tmp/jobs.csv"}
+    old_thread = state.thread_id
+
+    streamlit_app.start_next_cycle(now=5000)
+
+    assert len(recovered) == 1 and recovered[0].endswith(streamlit_app.CSV_FILENAME)
+    assert state.thread_id != old_thread
+    assert state.main_response is None
+    assert state.phase == "starting"
+    assert state.pending_inputs == {"userPrompt": "python jobs in Berlin"}
+    assert state.schedule["runs"] == 2
+
+
+def test_stopping_keeps_the_current_results_but_drops_the_schedule(streamlit_app):
+    state = _schedule(streamlit_app)
+    state.phase = "done"
+
+    streamlit_app.stop_schedule()
+
+    assert state.schedule is None
+    assert state.phase == "done"
+    assert state.user_prompt == "python jobs in Berlin"
+
+
+def test_a_new_session_also_stops_repeating(streamlit_app):
+    state = _schedule(streamlit_app)
+
+    streamlit_app.reset_session()
+
+    assert state.schedule is None and state.user_prompt is None
+
+
+@pytest.mark.parametrize("seconds,expected", [
+    (-5, "0 min"), (59, "0 min"), (61, "1 min"), (3600, "1 h 0 min"), (5400, "1 h 30 min"),
+])
+def test_format_remaining(streamlit_app, seconds, expected):
+    assert streamlit_app.format_remaining(seconds) == expected

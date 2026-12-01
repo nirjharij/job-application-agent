@@ -17,7 +17,7 @@ from tools.resume_handler_agent_tools import (
     resume_corrections_and_download,
 )
 
-from conftest import CSV_FIELDNAMES, FakeRuntime, job_row, read_csv, write_csv
+from conftest import CSV_FIELDNAMES, FakeResumeContext, FakeRuntime, job_row, read_csv, write_csv
 
 PDF_B64 = base64.b64encode(b"%PDF-1.4 not really a pdf").decode()
 
@@ -234,12 +234,13 @@ async def test_generate_tailored_resume_sends_the_corrections_and_the_pdf(tmp_pa
 # --- analyze_resume_and_make_suggestions ----------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    "state",
-    [{}, {"pathToJobsCsv": "/tmp/x.csv"}, {"pdfBase64": PDF_B64}],
-)
-async def test_analyze_returns_a_guard_string_without_csv_or_pdf(state):
-    assert await analyze_resume_and_make_suggestions.coroutine(runtime=FakeRuntime(state=state)) == (
+_GUARD_CASES = [({}, None), ({"pathToJobsCsv": "/tmp/x.csv"}, None), ({}, PDF_B64)]
+
+
+@pytest.mark.parametrize("state,resume_pdf", _GUARD_CASES)
+async def test_analyze_returns_a_guard_string_without_csv_or_pdf(state, resume_pdf):
+    runtime = FakeRuntime(state=state, context=FakeResumeContext(resume_pdf))
+    assert await analyze_resume_and_make_suggestions.coroutine(runtime=runtime) == (
         "No CSV file path key found"
     )
 
@@ -249,7 +250,7 @@ async def test_analyze_adds_suggestion_columns_to_every_row(jobs_csv, monkeypatc
     monkeypatch.setattr(rh, "get_llm", lambda: llm)
 
     await analyze_resume_and_make_suggestions.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext(PDF_B64))
     )
 
     rows, fieldnames = read_csv(jobs_csv)
@@ -263,7 +264,7 @@ async def test_analyze_defaults_every_row_to_not_applied(jobs_csv, monkeypatch, 
     monkeypatch.setattr(rh, "get_llm", lambda: fake_llm("- do x"))
 
     await analyze_resume_and_make_suggestions.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext(PDF_B64))
     )
 
     # Written as Python False, read back as the string "False" — this is what the download gate reads.
@@ -275,7 +276,7 @@ async def test_analyze_sends_each_job_description_to_the_model(jobs_csv, monkeyp
     monkeypatch.setattr(rh, "get_llm", lambda: llm)
 
     await analyze_resume_and_make_suggestions.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext(PDF_B64))
     )
 
     prompts = [messages[0].content[0]["text"] for messages in llm.calls]
@@ -289,7 +290,7 @@ async def test_analyze_on_an_empty_csv_raises(tmp_path):
     empty.write_text("")
     with pytest.raises(TypeError):
         await analyze_resume_and_make_suggestions.coroutine(
-            runtime=FakeRuntime(state={"pathToJobsCsv": str(empty), "pdfBase64": PDF_B64})
+            runtime=FakeRuntime(state={"pathToJobsCsv": str(empty)}, context=FakeResumeContext(PDF_B64))
         )
 
 
@@ -332,7 +333,7 @@ def _csv_with_flags(tmp_path, *flags):
 async def test_truthy_flag_variants_generate_a_resume(tmp_path, stub_generate, flag):
     path = _csv_with_flags(tmp_path, flag)
     await resume_corrections_and_download.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": path, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": path}, context=FakeResumeContext(PDF_B64))
     )
     assert len(stub_generate) == 1
 
@@ -342,7 +343,7 @@ async def test_non_true_flags_are_skipped(tmp_path, stub_generate, flag):
     # "False" is what analyze_resume_and_make_suggestions writes, so this is the default path.
     path = _csv_with_flags(tmp_path, flag)
     await resume_corrections_and_download.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": path, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": path}, context=FakeResumeContext(PDF_B64))
     )
     assert stub_generate == []
 
@@ -350,7 +351,7 @@ async def test_non_true_flags_are_skipped(tmp_path, stub_generate, flag):
 async def test_only_approved_rows_get_a_tailored_path(tmp_path, stub_generate):
     path = _csv_with_flags(tmp_path, "True", "False", "True")
     await resume_corrections_and_download.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": path, "pdfBase64": PDF_B64})
+        runtime=FakeRuntime(state={"pathToJobsCsv": path}, context=FakeResumeContext(PDF_B64))
     )
 
     rows, fieldnames = read_csv(path)
@@ -364,7 +365,7 @@ async def test_only_approved_rows_get_a_tailored_path(tmp_path, stub_generate):
 
 async def test_rerunning_does_not_duplicate_the_tailored_path_column(tmp_path, stub_generate):
     path = _csv_with_flags(tmp_path, "True")
-    runtime = FakeRuntime(state={"pathToJobsCsv": path, "pdfBase64": PDF_B64})
+    runtime = FakeRuntime(state={"pathToJobsCsv": path}, context=FakeResumeContext(PDF_B64))
 
     await resume_corrections_and_download.coroutine(runtime=runtime)
     first = read_csv(path)[1]
@@ -377,7 +378,7 @@ async def test_rerunning_does_not_duplicate_the_tailored_path_column(tmp_path, s
 async def test_returns_a_command_carrying_the_saved_files(tmp_path, stub_generate):
     path = _csv_with_flags(tmp_path, "True", "True")
     result = await resume_corrections_and_download.coroutine(
-        runtime=FakeRuntime(state={"pathToJobsCsv": path, "pdfBase64": PDF_B64}, tool_call_id="c1")
+        runtime=FakeRuntime(state={"pathToJobsCsv": path}, context=FakeResumeContext(PDF_B64), tool_call_id="c1")
     )
 
     assert result.update["pathToJobsCsv"] == path
@@ -390,9 +391,10 @@ async def test_returns_a_command_carrying_the_saved_files(tmp_path, stub_generat
     assert "Saved 2 tailored resume file(s)" in message.content
 
 
-@pytest.mark.parametrize("state", [{}, {"pathToJobsCsv": "/tmp/x.csv"}, {"pdfBase64": PDF_B64}])
-async def test_download_returns_a_guard_string_without_csv_or_pdf(state):
-    assert await resume_corrections_and_download.coroutine(runtime=FakeRuntime(state=state)) == (
+@pytest.mark.parametrize("state,resume_pdf", _GUARD_CASES)
+async def test_download_returns_a_guard_string_without_csv_or_pdf(state, resume_pdf):
+    runtime = FakeRuntime(state=state, context=FakeResumeContext(resume_pdf))
+    assert await resume_corrections_and_download.coroutine(runtime=runtime) == (
         "No CSV file path key found"
     )
 
@@ -403,5 +405,5 @@ async def test_download_on_an_empty_csv_raises(tmp_path):
     empty.write_text("")
     with pytest.raises(TypeError):
         await resume_corrections_and_download.coroutine(
-            runtime=FakeRuntime(state={"pathToJobsCsv": str(empty), "pdfBase64": PDF_B64})
+            runtime=FakeRuntime(state={"pathToJobsCsv": str(empty)}, context=FakeResumeContext(PDF_B64))
         )

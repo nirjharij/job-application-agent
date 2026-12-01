@@ -12,24 +12,39 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
   - `agent.py` only defines the `AgentState` subclasses and builds the four agents — prompts and
     tools live elsewhere so agent wiring stays readable on its own.
   - `prompts/` — one file per agent's system prompt (`main_agent_prompt.py`,
-    `job_search_agent_prompt.py`, `resume_handler_agent_prompt.py`, `apply_jobs_agent_prompt.py`).
+    `job_search_agent_prompt.py`, `resume_handler_agent_prompt.py`, `apply_jobs_agent_prompt.py`),
+    plus `job_filler_agent_prompt.py` — the system prompt for the per-job form-filling loop inside
+    `start_applying` (not a `create_agent` graph of its own; see "Applying to jobs" below).
   - `tools/` — one file per subagent's toolset (`job_search_agent_tools.py`,
-    `resume_handler_agent_tools.py`, `apply_jobs_agent_tools.py`); `call_job_search_agent` stays
-    defined inline in `agent.py` since it closes over the `job_search_agent` graph built in the
-    same function.
-  - `utilities/` — the LinkedIn scraper (`linkedin/linkedin_scraper.py`, via the LinkedIn MCP
-    server) and `jobs_db.py` (the Postgres `jobs_applied` dedup table helpers).
+    `resume_handler_agent_tools.py`, `apply_jobs_agent_tools.py`); the `call_*_agent` tools stay
+    defined inline in `agent.py` since each closes over the subagent graph built in the same function.
+  - `utilities/`:
+    - `linkedin/linkedin_scraper.py` — the LinkedIn scraper (via the LinkedIn MCP server).
+    - `linkedin/linkedin_session.py` — one-time script that writes the Playwright storage_state
+      file from LinkedIn cookies (see "Setup & running" below).
+    - `mcp_tools.py` — the two long-lived MCP sessions (LinkedIn for search, Playwright for
+      applying) and `_call_mcp_tool`'s timeout/retry wrapper.
+    - `jobs_db.py` — the Postgres `jobs_applied` dedup table helpers.
+    - `jobs_csv.py` — read/update helpers for the jobs csv, the `job_application_status` values,
+      and the startup recovery `recover_and_reset_jobs_csv`.
+    - `applicant_profile.py` — extracts the applicant's details from the resume, cached in Postgres.
+    - `validation.py` — resume upload / prompt validation for the Streamlit form.
   - `ui/browser.py` — a Playwright helper that opens a job's URL in a real browser window; no longer
     called from anywhere (superseded by `apply_jobs_agent`'s bulk-apply flow), left in place as dead
     code rather than deleted along with the feature that used it.
-  - `config.py` — just the shared `MODEL` constant, split out so both `agent.py` and the tools
-    modules can import it without a circular import.
+  - `config.py` — shared constants and `get_llm()`: `MODEL`, LLM timeout/retry settings, the
+    output directory and csv filename, the LinkedIn storage_state path, and both MCP server configs.
+    Split out so both `agent.py` and the tools modules can import it without a circular import.
+  - `logging_config.py` — `configure_logging()`: a rotating file under `app/logs/` plus the console.
 - **`notebooks/`** — the code for building the agent from scratch, in steps, with duplicated copies
   of `job_scraper.py`/`linkedin_scraper.py`. This shows how the agent was built and why; it is not
-  the thing to modify when fixing/extending app behavior — `
-- app/` is.
+  the thing to modify when fixing/extending app behavior — `app/` is.
 
-There is no test suite, linter, or build step configured in this repo.
+Tests live in `tests/` (pytest + pytest-asyncio, configured in `pyproject.toml`); run them from the
+repo root with `uv run pytest`. `tests/conftest.py` has the shared fakes (`FakeRuntime`,
+`FakeResumeContext`, `FakeJobSearchContext`, ...) and explains the conventions. Lint with
+`uv run ruff check app` (`ruff` is a dev dependency; a `.claude` PostToolUse hook also runs it on
+every edited file). There is no build step.
 
 ## Setup & running
 
@@ -43,8 +58,8 @@ uv sync                                    # install dependencies
 A `.env` file in the project root must define at least `OPENAI_API_KEY` (`LANGSMITH_*` vars are
 optional, for tracing). `JOBS_DB_URI` (defaults to
 `postgresql://postgres:postgres@localhost:5432/postgres?sslmode=disable` if unset — see `app/utilities/jobs_db.py`)
-points at a running Postgres instance used both for `main_agent`'s long-term memory store and the
-`jobs_applied` dedup table; nothing else in the app touches Postgres.
+points at a running Postgres instance used for `main_agent`'s long-term memory store, the
+`jobs_applied` dedup table, and the `applicant_profiles` cache; nothing else in the app touches Postgres.
 
 Run the app (from the `app/` directory):
 ```bash
@@ -72,12 +87,16 @@ package, unrelated to `apply_jobs_agent`'s own Playwright browser below), not a 
 avoids running fully headless, since headless Chromium announces itself to LinkedIn via its user
 agent and gets flagged as a bot; instead it launches headed, then hands off to a windowless CDP
 target and closes the visible startup window — a handoff Chromium can't complete before its startup
-window is drawn, so the brief flash is unavoidable. It only happens once per app run (the connection
-is cached and reused for every later search), and there's nothing to configure here since the
-package isn't vendored in this repo.
+window is drawn, so the brief flash is unavoidable. It only happens once per app run because
+`get_linkedin_mcp_tools()` (`app/utilities/mcp_tools.py`) holds one MCP session open and loads tools
+from it — tools from `MultiServerMCPClient.get_tools()` instead carry no session, and
+`langchain_mcp_adapters` would spawn a fresh server subprocess (and flash) on *every* tool call. If a
+search fails, `reset_linkedin_mcp_session()` drops the session so the next search starts a new server.
+There's nothing to configure on the server side since the package isn't vendored in this repo.
 
-To let `apply_jobs_agent`'s Playwright browser open LinkedIn job pages already signed in (rather
-than hitting LinkedIn's sign-in wall on every run), a one-time setup seeds a storage_state file from
+`apply_jobs_agent`'s browser is the Playwright MCP server (`@playwright/mcp`, launched via `npx`, so
+Node.js must be installed). To let it open LinkedIn job pages already signed in (rather than
+hitting LinkedIn's sign-in wall on every run), a one-time setup seeds a storage_state file from
 manually-copied `li_at` and `JSESSIONID` cookies — see `app/utilities/linkedin/linkedin_session.py`
 for why (in short: signing into LinkedIn via "Sign in with Google" inside the automated browser gets
 blocked by Google itself, not LinkedIn, so the login has to happen in a normal browser instead).
@@ -90,7 +109,8 @@ linkedin.com, since LinkedIn also uses `JSESSIONID` as a CSRF token paired with 
 3. From `app/`: `uv run --project .. python -m utilities.linkedin.linkedin_session`, paste both
    values when prompted.
 
-This writes `app/linkedin_storage_state.json` (gitignored, same sensitivity tier as `.env`). Redo it
+This writes `app/linkedin_storage_state.json` (gitignored, same sensitivity tier as `.env`), which
+`PLAYWRIGHT_MCP_CONFIG` in `config.py` passes to the server as `--storage-state`. Redo it
 whenever the cookie stops working (password change, LinkedIn's "unusual activity" check, or its
 natural ~1yr expiry).
 
@@ -135,9 +155,11 @@ after being resumed) — no relay message needed. See "Streamlit app" below for 
   updating `pathToJobsCsv`).
 - **`resume_handler_agent`** (`ResumeHandlerAgentState`) — entered only via `main_agent`'s
   `call_resume_handler_agent`. Tools: `analyze_resume_and_make_suggestions` (compares the resume PDF
-  to each job description, writes suggestions + `apply=False` back into the jobs csv),
-  `resume_corrections_and_download` (generates one tailored resume `.txt` per row with `apply=True`,
-  never overwriting the original resume) — its `HumanInTheLoopMiddleware` interrupt is configured on
+  to each job description, writes suggestions + `apply_resume_corrections=False` back into the jobs
+  csv), `resume_corrections_and_download` (for each row with `apply_resume_corrections=True`, has the
+  LLM rewrite the resume and renders it as a PDF at `output/<company>/<name>_resume.pdf`, styled to
+  match the original; every other row, or a failed rewrite, gets the original `output/resume.pdf`
+  path; the original is never overwritten) — its `HumanInTheLoopMiddleware` interrupt is configured on
   this tool, and per the nested-propagation design above, pausing here pauses `main_agent`'s own run.
 - **`apply_jobs_agent`** (`ApplyJobsAgentState`) — entered only via `main_agent`'s
   `call_apply_jobs_agent`; its `HumanInTheLoopMiddleware` interrupt is configured on
@@ -150,27 +172,49 @@ after being resumed) — no relay message needed. See "Streamlit app" below for 
   below), decoupled entirely from the agent run. See "Applying to jobs" below for its tools.
 
 Key state-passing conventions:
+- State vs. runtime context: state (`*AgentState`) is mutable, checkpointed, and updated by tools
+  via `Command(update=...)`; context (`context_schema=` dataclass, read as `runtime.context`) is
+  read-only, set by whoever calls `.ainvoke(..., context=...)`, and *not* checkpointed — so it must
+  be passed again on every call, including `Command(resume=...)` calls.
 - Search is LinkedIn-only — there is no `platform` concept anywhere in the pipeline. `role`,
-  `city`, and `numJobs` are parsed by `main_agent`'s own LLM from the user's free-text message and
-  passed as `call_job_search_agent` tool-call arguments (`numJobs` defaults to 3 when unspecified);
-  `job_finder` additionally clamps `numJobs` to `[1, 10]` itself regardless of what it's given.
+  `location`, and `num_jobs` are parsed once by `main_agent`'s own LLM from the user's free-text
+  message as `call_job_search_agent` tool-call arguments (`num_jobs` defaults to 3), which passes
+  them into `job_search_agent` as `JobSearchContext`. `job_finder` takes no LLM arguments at all — it
+  reads them from `runtime.context`, so the subagent's LLM can't drift from what main decided — and
+  clamps `num_jobs` to `[1, 10]`. The same goes for the optional LinkedIn search filters
+  (`date_posted`, `job_type`, `experience_level`, `work_type`, `easy_apply`, `sort_by`): `main_agent`
+  sets them as `call_job_search_agent` arguments only when the user's message asks for them, typed as
+  `Literal`s from `utilities/linkedin/search_filters.py` so the tool schema only allows the values
+  `mcp-server-linkedin`'s `search_jobs` accepts. They travel as `JobSearchContext.filters`
+  (a `JobSearchFilters`) down to the scraper, which sends only the ones that are set. Accounts on
+  LinkedIn's redesigned job search drop every filter except `date_posted` (the server reports this
+  as a `filters_dropped` section error); when `location` or work type (`f_WT`) was dropped, the
+  scraper searches once more with them folded into the keywords (`"remote dev in Berlin"`), since
+  that search reads them from the words of the query. The others can't be recovered, so they're
+  only logged. `max_pages` stays fixed at 1 (one page already holds more than the 10-job cap);
+  `start`/`tool_timeout` are on the server's internal extractor, not on its MCP tool.
+- The resume PDF (base64) is `ResumeContext(resume_pdf=...)`, the `context_schema` of `main_agent`,
+  `resume_handler_agent`, and `apply_jobs_agent` — not state, since it never changes during a run.
+  Streamlit keeps it in `st.session_state.resume_pdf` and passes it on both the initial
+  `main_agent.ainvoke` and every resume; `call_resume_handler_agent`/`call_apply_jobs_agent` forward
+  it with `context=runtime.context`.
 - `pathToJobsCsv` is the single source of truth for where the jobs csv lives; it flows from
   `job_finder` → `main_agent` state → the Streamlit session → `resume_handler_agent` state, and
   `call_apply_jobs_agent` reads it back out of `main_agent`'s own state (`runtime.state.get
   ("pathToJobsCsv")`, unchanged since the original search) to pass into `apply_jobs_agent`.
-- `applicantProfile` (name/email/phone/etc., collected once in the Streamlit form alongside the
-  resume) flows the same way as `pathToJobsCsv`: the Streamlit app puts it into `main_agent` state on
-  the initial call, `call_apply_jobs_agent` reads it back out of `main_agent`'s own state, and passes
-  it into `apply_jobs_agent` as `JobApplyContext` — not state, since it's static for the whole
-  `apply_jobs_agent` run. `start_applying` (`tools/apply_jobs_agent_tools.py`) reads
-  `runtime.context.applicantProfile` and surfaces it in its return message, which is what
-  `apply_jobs_agent` actually fills forms with, alongside each job's `tailored_resume_path`.
+- The applicant's details (name/email/phone/etc.) aren't collected in the form — they're extracted
+  from the resume by `get_or_extract_applicant_profile` (`utilities/applicant_profile.py`, cached in
+  Postgres by resume hash), called from `start_applying` with `runtime.context.resume_pdf`.
 - The jobs csv itself accumulates columns as the pipeline progresses: scraper output
-  (`title`/`company`/`location`/.../`description`/`url`) → `+resume_corrections`, `+apply` (from
-  analysis) → `+tailored_resume_path` (from download). Whether a job has actually been applied to
-  lives in Postgres (`jobs_applied`), not the csv — see "Long-term memory & dedup" below.
+  (`title`/`company`/`location`/.../`description`/`url`) → `+resume_corrections`,
+  `+apply_resume_corrections` (from analysis) → `+tailored_resume_path` (from download) →
+  `+job_application_status`, `+fill_status` (from `start_applying`: status `"applying"`, and one of
+  `FILL_STATUSES` in `tools/apply_jobs_agent_tools.py`, the labels the job-filler prompt must reply
+  with) → `job_application_status="applied"` (from the "Mark as Applied" button). The csv status is
+  only for the UI; whether a job has been applied to, for dedup across searches, lives in Postgres
+  (`jobs_applied`) — see "Long-term memory & dedup" below.
 - The Streamlit "Approve"/"Reject" buttons during the `reviewing` phase do not go through the
-  human-in-the-loop `Command(resume=...)` decision at all — they just flip `apply` True/False
+  human-in-the-loop `Command(resume=...)` decision at all — they just flip `apply_resume_corrections` True/False
   directly in the csv via `update_job_row`. The single "Continue" button always resumes the
   interrupted graph with `{"type": "approve"}` regardless of which rows were picked; the interrupt
   exists purely to pause before generation so the human can review suggestions, not to gate
@@ -178,7 +222,7 @@ Key state-passing conventions:
 
 ### Long-term memory & dedup (`app/utilities/jobs_db.py`)
 
-A single Postgres instance (`JOBS_DB_URI`) serves two unrelated purposes:
+A single Postgres instance (`JOBS_DB_URI`) serves three unrelated purposes:
 - **`main_agent`'s long-term memory** — a `langgraph.store.postgres.PostgresStore`, passed as
   `store=` to `main_agent`'s `create_agent(...)` call. `PostgresStore.from_conn_string(...)` is a
   context manager; `build_agent()` enters it manually (`.__enter__()`) and never exits, so the pool
@@ -188,10 +232,14 @@ A single Postgres instance (`JOBS_DB_URI`) serves two unrelated purposes:
   `uuid.uuid5(uuid.NAMESPACE_URL, url)` — deterministic, so the same job url always maps to the same
   row without needing a prior lookup to get an id. `mark_job_applied(url)` is called directly from
   `streamlit_app.py`'s per-job "Mark as Applied" button handler (see "Streamlit app" below) — not from
-  any `apply_jobs_agent` tool — once the human clicks it for that specific job (replacing the old
-  `decision="applied"` csv column); `is_job_applied(url)` gates both scrapers
-  (`job_scraper.py`, `linkedin_scraper.py`) so already-applied jobs are skipped before being written to
-  a new search's csv.
+  any `apply_jobs_agent` tool — once the human clicks it for that specific job. It is also called at
+  startup by `recover_and_reset_jobs_csv` (`utilities/jobs_csv.py`, from `build_agent()`) for every
+  row of the previous run's csv still at `job_application_status="applying"`, before that csv is
+  deleted. `is_job_applied(url)` gates `linkedin_scraper.py` so already-applied jobs are skipped
+  before being written to a new search's csv. Urls are normalized (query string, fragment, and
+  trailing slash stripped) before hashing, so LinkedIn's tracking params don't change the id.
+- **`applicant_profiles` cache** — `utilities/applicant_profile.py` stores each resume's extracted
+  applicant profile, keyed by a sha256 of the resume, so it is extracted once per resume.
 
 ### Streamlit app (`app/streamlit_app.py`)
 
@@ -219,7 +267,23 @@ config=main_config)` — used both after "Continue" in `reviewing` and after eve
 sleeps briefly, and reruns; once every tab is closed, it just sets phase to `resuming` — the actual
 resume (which lets the now-trivial `request_application_review` tool finish, so `main_agent`'s run
 can complete) happens there, uniformly with every other resume. Once the run completes, `done` shows
-a "Mark as Applied" button per job row that was actually filled in — see "Jobs found" table below.
+a "Mark as Applied" button in the "Jobs found" table for each job row at `job_application_status="applying"`.
+The "Agent summary" under it is rendered from the csv, not from `main_agent`'s final message: a fixed
+"Agent completed execution." line, a Job Title / Resume Used / Status table, and a fixed next-step
+line. That's also why none of the agents/tools append "Next step: ..." text to their outputs anymore.
+
+**Repeated search.** The `idle` form offers "Search once" or "Search repeatedly" plus an interval in
+hours (shown only for the latter; both widgets sit outside the `st.form`, since widgets inside one
+don't rerun the page). Repeating sets `st.session_state.schedule` (`interval_hours`, `next_run_at`,
+`runs`); `begin_run()` sets `next_run_at` one interval after each run *starts*. Every cycle is the
+full pipeline, human review pauses included. While `done`/`search_failed`, the
+`schedule_countdown()` fragment (`st.fragment(run_every=30)`) shows the countdown and, once due,
+calls `start_next_cycle()`: `recover_and_reset_jobs_csv` (so the last cycle's filled-in jobs count as
+applied and aren't refilled), a fresh `thread_id`, and the saved `user_prompt`/`resume_pdf`. The
+sidebar's "Stop repeating" button only clears the schedule. It isn't rendered during `BUSY_PHASES`,
+so it never interrupts an agent call, and the current run's results stay on screen. `off_topic` and
+"Start new session"/"Start a new search" also stop it. The schedule lives in the browser session, so
+it only ticks while the page is open.
 
 Phases that call a long-running agent (`starting`, `resuming`) are handled at the very top of the
 script, before any interactive widget renders — this ensures the "busy" UI state (no clickable
@@ -242,69 +306,66 @@ salary_max, salary_currency, description, url`.
 
 ### Applying to jobs (`app/tools/apply_jobs_agent_tools.py`)
 
-`apply_jobs_agent`'s tools are the stock `langchain_community` `PlayWrightBrowserToolkit` tools
-(`navigate_browser`, `click_element`, `extract_text`, `extract_hyperlinks`, `get_elements`,
-`previous_webpage`, `current_webpage`) plus custom ones defined here (`start_applying`,
-`open_new_tab`, `fill_element`, `upload_file`, `request_application_review`) — unlike the earlier
-`browser-use`-based design, there's no separate LLM loop hidden inside a library call; the agent's
-own `create_agent` tool-calling loop *is* what decides each click/fill/navigate, one small step at a
-time, driven by `prompts/apply_jobs_agent_prompt.py`.
+`apply_jobs_agent` itself has only two tools, `start_applying` and `request_application_review`, and
+never touches the browser. `prompts/apply_jobs_agent_prompt.py` just tells it to call them in that
+order. All browser work happens inside `start_applying`, using the Playwright MCP server's tools
+(`browser_tabs`, `browser_snapshot`, `browser_click`, `browser_type`, `browser_fill_form`,
+`browser_file_upload`, `browser_navigate`, ...).
 
-- All tools share one real, visible Playwright browser (`_browser` at module level), built once by
-  `build_playwright_tools()` from `agent.py`'s `build_agent()` and kept alive for the app's entire
-  process lifetime — no lazy create/teardown/recreate cycle between apply runs, deliberately simpler
-  than the churn that caused problems in the `browser-use` version. Trade-off: if the human fully
-  quits the browser app itself (not just closes individual job tabs), the Streamlit process needs
-  restarting too, since there's no recovery path for a dead shared browser.
-- **Must use `playwright.async_api` directly** (`async_playwright().start()` +
-  `browser.chromium.launch(...)`), not `langchain_community`'s `create_async_playwright_browser()`
-  helper or Playwright's sync API — both of those either wrap a `run_until_complete()` call or are
-  Playwright's sync API itself, and neither can run inside a thread that already has an asyncio event
-  loop running in it, which every call site here does. This bit during development: the failure
-  doesn't surface at browser-launch time, only at the next unrelated event-loop call.
+- `start_applying` reads every row in the jobs csv (deliberately unfiltered — whether a job's resume
+  was tailored/approved is an independent decision from whether to apply to it), gets the applicant's
+  details (extracted from the resume, see above), and then fills in each job **sequentially**, one at
+  a time. For each job it sets `job_application_status="applying"` in the csv, runs `_fill_one_job`,
+  and writes the result to `fill_status`. It is *not* gated, so the whole fill-in loop runs
+  automatically once it's called, and it returns a one-line-per-job summary.
+- `_fill_one_job` is a plain `llm.bind_tools(mcp_tools)` loop, not a `create_agent` graph: a fresh
+  conversation per job (system prompt `prompts/job_filler_agent_prompt.py`, plus the job's url,
+  description, tailored resume path, and applicant details), capped at `_MAX_STEPS_PER_JOB` LLM turns.
+  A fresh conversation per job keeps one job's page snapshots from filling up the next job's context.
+  The prompt tells the model to open the job in a new tab (`browser_tabs` action=`new`), so every
+  earlier job's filled-in tab stays open; never to submit or log in; and to finish with exactly one
+  of `FILL_STATUSES` (`_to_fill_status` maps its reply onto one, falling back to "Could not complete").
+  A tool error is returned to the model as a `ToolMessage` rather than ending the job.
+- Jobs run sequentially, not with `asyncio.gather`, because they all share one browser and its
+  "current tab" — running them concurrently would race on it.
+- The browser is a single Playwright MCP session (`get_apply_jobs_mcp_tools()` in
+  `utilities/mcp_tools.py`): launched lazily on the first `start_applying` call, then held open for
+  the app's entire process lifetime, the same way `get_linkedin_mcp_tools()` holds the LinkedIn
+  session. `PLAYWRIGHT_MCP_CONFIG` (`config.py`) launches it headed with `--isolated` and
+  `--storage-state` (the LinkedIn cookies file, see "Setup & running"), plus
+  `--allow-unrestricted-file-access` so `browser_file_upload` can read the tailored resume from
+  `output/`. `browser_close` is filtered out of the tool list, since an accidental call would kill
+  the shared browser. There is no reset for this session (unlike `reset_linkedin_mcp_session()`), so
+  if the MCP server dies the Streamlit process needs restarting.
 - **`streamlit_app.py` runs everything on one persistent event loop, not a fresh `asyncio.run()` per
-  call.** `asyncio.run()` creates a new loop and closes it when the coroutine returns; since the
-  shared Playwright browser above is opened once (inside whichever call runs `build_agent()`) and
-  reused for the app's entire lifetime, calling it from a *different*, later `asyncio.run()` loop
-  doesn't work — asyncio transports can't be used across event loops, and using it that way manifests
-  as an immediate "transport closed" error (or a hang, depending on the runtime) the first time a
-  tool actually touches `_browser`, not at build or launch time. `streamlit_app.py` avoids this with
+  call.** `asyncio.run()` creates a new loop and closes it when the coroutine returns. Both MCP
+  sessions are stdio subprocess connections opened inside whichever loop first used them and reused
+  for the process's lifetime; asyncio transports can't be used across event loops, so calling them
+  from a later `asyncio.run()` loop fails with a "transport closed" error (or a hang) the first time a
+  tool is called, not when the session is opened. `streamlit_app.py` avoids this with
   `get_event_loop()` (an `@st.cache_resource`-cached `asyncio.new_event_loop()`) and a `run(coro)`
   helper that calls `get_event_loop().run_until_complete(coro)` — used for every agent call in the
-  file, including the one inside `get_agents()` that runs `build_agent()` itself, so the browser and
-  every later call to use it share the same loop for the process's whole lifetime.
-- The stock `NavigateTool` always navigates the *current* page (`context.pages[-1]`), reusing
-  whatever tab is already open rather than creating a new one — so `open_new_tab` (which does
-  `context.new_page()` itself) is what `apply_jobs_agent_prompt.py` tells the agent to use once per
-  job, keeping every previous job's filled-out tab open while a new one becomes current.
-- `start_applying` reads every row in the jobs csv (deliberately unfiltered — whether a job's resume
-  was tailored/approved is an independent decision from whether to apply to it) and returns their
-  url/description, plus the applicant's own details from `runtime.context.applicantProfile`
-  (`JobApplyContext`), as its tool output — it is *not* gated, so the whole fill-in loop for every job
-  runs automatically once it's called.
+  file, including the one inside `get_agents()` that runs `build_agent()` itself, plus
+  `pending_tabs_open()`.
 - `request_application_review` is the tool `HumanInTheLoopMiddleware` gates
   (`interrupt_on={"request_application_review": True}` in `agent.py`) — the pause happens right before
   it runs, after every job has already been opened and filled in, not before any browser action (see
   `apply_jobs_agent` in "Agent graph" above for why filling isn't gated). It does nothing but serve as
-  that pause point — it no longer marks anything applied (that used to be `post_job_apply`'s job); it
-  just returns a confirmation string once resumed. The "wait for the human to review, submit, and
-  close every tab" logic lives in Streamlit's `applying_wait` phase (see "Streamlit app" above), which
-  polls `pending_tabs_open()` and only moves on to resuming `main_agent` once every tab is confirmed
-  closed. Marking a job applied is now fully decoupled from this tool/interrupt: once the run
-  completes, `streamlit_app.py` shows a "Mark as Applied" button per job row whose
-  `job_application_status` is `"applying"` (set by `start_applying`), and clicking it calls
-  `mark_job_applied` + `update_job_row` directly — a plain Streamlit action, not a graph call.
-- `extract_text` (one of the stock toolkit tools) needs `lxml` for its `BeautifulSoup` parser —
-  previously only present transitively via the now-removed `browser-use` dependency, so it's now
-  listed explicitly in `pyproject.toml`. Missing it fails at first use of `extract_text`, not at
-  browser-launch time, which made it easy to miss during testing.
+  that pause point and returns a confirmation string once resumed. The "wait for the human to review,
+  submit, and close every tab" logic lives in Streamlit's `applying_wait` phase (see "Streamlit app"
+  above), which polls `pending_tabs_open()` — a `browser_tabs` action=`list` call on the shared
+  session, true while any tab is on a url other than `about:blank` (and assumed true if the call
+  fails) — and only moves on to resuming `main_agent` once every tab is closed. Marking a job applied
+  is fully decoupled from this tool/interrupt: once the run completes, `streamlit_app.py` shows a
+  "Mark as Applied" button per job row whose `job_application_status` is `"applying"`, and clicking it
+  calls `mark_job_applied` + `update_job_row` directly — a plain Streamlit action, not a graph call.
 
 ### Model
 
-All LLM calls (agents and direct `init_chat_model` calls inside tools) use `MODEL = "gpt-5-nano"`,
-defined once in `app/config.py`. The number of jobs per search is user-configurable from the Streamlit
-form (1-10, default 3) — it flows through state as `numJobs` (`JobApplicationAgentState` →
-`JobSearchAgentState` → read directly in `job_finder`, the same state-passing pattern used for
-`platform`) rather than as a model-supplied tool argument, to bound scraping time/LLM cost reliably.
-`apply_jobs_agent` uses `config.MODEL` like every other agent here — no exception, since it's a
-regular `create_agent` graph rather than a separate library's own agent abstraction.
+Every LLM call (all four agents, `_fill_one_job`, and the direct calls inside the resume and
+applicant-profile tools) goes through `get_llm()` in `app/config.py`: `MODEL = "gpt-5-nano"` with a
+shared `LLM_TIMEOUT_SECONDS`/`LLM_MAX_RETRIES` policy (retries are the provider SDK's own backoff).
+`build_agent()` builds one instance and shares it across all four agents. The number of jobs per
+search (1-10, default 3) reaches `job_finder` through `JobSearchContext` rather than as a
+`job_finder` tool argument, to bound scraping time/LLM cost reliably (see "Key state-passing
+conventions" above).

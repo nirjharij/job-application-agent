@@ -5,13 +5,16 @@ import pytest
 from tools import apply_jobs_agent_tools as aj
 from tools.apply_jobs_agent_tools import (
     _MAX_STEPS_PER_JOB,
+    FILL_STATUS_FALLBACK,
+    FILL_STATUSES,
     _fill_one_job,
+    _to_fill_status,
     pending_tabs_open,
     request_application_review,
     start_applying,
 )
 
-from conftest import CSV_FIELDNAMES, FakeProfileContext, FakeResponse, FakeRuntime, write_csv
+from conftest import CSV_FIELDNAMES, FakeResponse, FakeResumeContext, FakeRuntime, read_csv, write_csv
 
 JOB = {"url": "https://x/jobs/view/1/", "description": "Python role", "tailored_resume_path": "/r.pdf"}
 
@@ -80,8 +83,24 @@ async def test_fill_one_job_reports_an_unknown_tool_without_stopping(fake_llm):
 async def test_fill_one_job_gives_up_after_the_step_cap(fake_llm):
     llm = fake_llm(FakeResponse("", [{"name": "nope", "id": "t1", "args": {}}]))
 
-    assert await _fill_one_job(llm, {}, JOB, "-") == "Gave up after too many steps without finishing."
+    assert await _fill_one_job(llm, {}, JOB, "-") == FILL_STATUS_FALLBACK
     assert len(llm.calls) == _MAX_STEPS_PER_JOB
+
+
+# --- _to_fill_status ------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("status", FILL_STATUSES)
+def test_an_exact_label_maps_to_itself(status):
+    assert _to_fill_status(status) == status
+
+
+def test_a_label_is_found_case_insensitively_inside_extra_text():
+    assert _to_fill_status("Status: needs MANUAL sign-in.") == "Needs manual sign-in"
+
+
+def test_an_unrecognized_reply_falls_back():
+    assert _to_fill_status("I filled some of it in.") == FILL_STATUS_FALLBACK
 
 
 # --- start_applying -------------------------------------------------------------------------
@@ -115,7 +134,7 @@ def apply_env(monkeypatch, fake_llm):
 
         async def fake_fill(llm_with_tools, tools_by_name, job, profile_lines):
             seen.append((job, profile_lines))
-            outcome = (fill_results or {}).get(job["url"], "Filled it in.")
+            outcome = (fill_results or {}).get(job["url"], "Form filled")
             if isinstance(outcome, Exception):
                 raise outcome
             return outcome
@@ -128,9 +147,7 @@ def apply_env(monkeypatch, fake_llm):
 
 async def test_start_applying_processes_every_row_sequentially(jobs_csv, apply_env):
     seen = apply_env()
-    runtime = FakeRuntime(
-        state={"pathToJobsCsv": jobs_csv}, context=FakeProfileContext({"name": "Jane"})
-    )
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext())
 
     result = await start_applying.coroutine(runtime=runtime)
 
@@ -145,11 +162,12 @@ async def test_start_applying_formats_the_applicant_profile(jobs_csv, apply_env,
     seen = apply_env()
     profile = {"name": "Jane", "email": "jane@example.com", "phone": "", "notice_period": None}
 
-    async def fake_extract(pdf_base64):
+    async def fake_extract(resume_pdf):
+        assert resume_pdf == "fake-pdf-bytes"
         return profile
 
     monkeypatch.setattr(aj, "get_or_extract_applicant_profile", fake_extract)
-    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv, "pdfBase64": "fake-pdf-bytes"})
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext("fake-pdf-bytes"))
 
     await start_applying.coroutine(runtime=runtime)
 
@@ -157,10 +175,22 @@ async def test_start_applying_formats_the_applicant_profile(jobs_csv, apply_env,
     assert profile_lines == "- name: Jane\n- email: jane@example.com"  # blank fields are dropped
 
 
-@pytest.mark.parametrize("profile", [{}, None])
-async def test_start_applying_falls_back_when_no_profile_was_collected(jobs_csv, apply_env, profile):
+async def test_start_applying_falls_back_when_there_is_no_resume(jobs_csv, apply_env):
     seen = apply_env()
-    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeProfileContext(profile))
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext(None))
+
+    await start_applying.coroutine(runtime=runtime)
+    assert seen[0][1] == "(none provided)"
+
+
+async def test_start_applying_falls_back_when_nothing_was_extracted(jobs_csv, apply_env, monkeypatch):
+    seen = apply_env()
+
+    async def fake_extract(resume_pdf):
+        return {}
+
+    monkeypatch.setattr(aj, "get_or_extract_applicant_profile", fake_extract)
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext("fake-pdf-bytes"))
 
     await start_applying.coroutine(runtime=runtime)
     assert seen[0][1] == "(none provided)"
@@ -168,18 +198,28 @@ async def test_start_applying_falls_back_when_no_profile_was_collected(jobs_csv,
 
 async def test_start_applying_reports_a_failed_job_without_aborting_the_rest(jobs_csv, apply_env):
     seen = apply_env({"https://www.linkedin.com/jobs/view/111/": RuntimeError("tab crashed")})
-    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeProfileContext({}))
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext())
 
     result = await start_applying.coroutine(runtime=runtime)
 
     assert len(seen) == 2  # the second job still ran
-    assert "- https://www.linkedin.com/jobs/view/111/: Failed: tab crashed" in result.content
-    assert "- https://www.linkedin.com/jobs/view/222/: Filled it in." in result.content
+    assert f"- Backend Engineer: {FILL_STATUS_FALLBACK}" in result.content
+    assert "- Data Engineer: Form filled" in result.content
+
+
+async def test_start_applying_saves_each_jobs_fill_status_to_the_csv(jobs_csv, apply_env):
+    apply_env({"https://www.linkedin.com/jobs/view/111/": "Needs manual sign-in"})
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext())
+
+    await start_applying.coroutine(runtime=runtime)
+
+    rows, _ = read_csv(jobs_csv)
+    assert [r["fill_status"] for r in rows] == ["Needs manual sign-in", "Form filled"]
 
 
 async def test_start_applying_binds_the_mcp_tools_to_the_model(jobs_csv, apply_env, monkeypatch):
     apply_env()
-    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeProfileContext({}))
+    runtime = FakeRuntime(state={"pathToJobsCsv": jobs_csv}, context=FakeResumeContext())
     await start_applying.coroutine(runtime=runtime)
 
     assert [t.name for t in aj.get_llm().bound_tools] == ["browser_navigate"]

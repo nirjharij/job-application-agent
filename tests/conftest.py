@@ -50,10 +50,20 @@ class FakeRuntime:
 
 
 @dataclass
-class FakeProfileContext:
-    """Stand-in for agent.JobApplyContext."""
+class FakeResumeContext:
+    """Stand-in for agent.ResumeContext."""
 
-    applicantProfile: dict | None = None
+    resume_pdf: str | None = None
+
+
+@dataclass
+class FakeJobSearchContext:
+    """Stand-in for agent.JobSearchContext."""
+
+    role: str = "dev"
+    location: str = "berlin"
+    num_jobs: int = 3
+    filters: Any = None
 
 
 class FakeResponse:
@@ -139,7 +149,8 @@ def reset_module_state():
     yield
     mcp_tools._mcp_session = None
     mcp_tools._mcp_session_cm = None
-    mcp_tools._linkedin_client = None
+    mcp_tools._linkedin_session_cm = None
+    mcp_tools._linkedin_session = None
     mcp_tools._linkedin_tools = None
 
 
@@ -202,6 +213,7 @@ def streamlit_app(monkeypatch):
         return {"main_agent": object()}
 
     agent_stub.build_agent = build_agent
+    agent_stub.ResumeContext = FakeResumeContext
 
     monkeypatch.setitem(sys.modules, "streamlit", _StreamlitStub())
     monkeypatch.setitem(sys.modules, "agent", agent_stub)

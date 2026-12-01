@@ -39,6 +39,7 @@ dependencies = [
     "fpdf2>=2.8.7",
     "pymupdf>=1.28.0",
     "lxml>=6.1.1",
+    "langchain-typesafe>=0.0.1a3",
 ]
 
 [dependency-groups]
